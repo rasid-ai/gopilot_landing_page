@@ -1,0 +1,73 @@
+# Redeploy the live site from GitHub.
+#
+# WHY THIS EXISTS
+#
+# Netlify builds `main` on every push (see netlify.toml), so a code change
+# publishes itself. But the changelog is NOT in this repo: scripts/fetch-releases.mjs
+# reads https://api.rasid.ai/api at build time and snapshots it into
+# lib/content/releases.generated.json, which is gitignored and regenerated per
+# build. So when a new release is published in the portal, nothing in git changes
+# and the site keeps serving the release list it was last built with.
+#
+# The old workaround was an empty commit (see bc070c8, "chore: rebuild to publish
+# release 5.1.0"). This replaces that with a button: Actions tab -> Redeploy site
+# -> Run workflow. No commit, no junk in the history.
+#
+# SETUP (both steps are manual, one time)
+#
+#   1. Netlify -> Site configuration -> Build & deploy -> Build hooks ->
+#      Add build hook. Name it "GitHub redeploy", branch `main`. Copy the URL.
+#   2. GitHub -> Settings -> Secrets and variables -> Actions -> New repository
+#      secret, named NETLIFY_BUILD_HOOK, pasted value.
+#
+# The hook URL is an unauthenticated trigger: anyone holding it can start a
+# build. That is why it lives in a secret and is never echoed below.
+
+name: Redeploy site
+
+on:
+  workflow_dispatch:
+
+  # Uncomment to also rebuild on a schedule, so a release published in the
+  # portal reaches the site without anyone pressing anything. 07:00 UTC daily.
+  # Note this builds even when nothing changed, which costs Netlify build
+  # minutes — worth it only if waiting for someone to press the button is worse.
+  # schedule:
+  #   - cron: '0 7 * * *'
+
+# No repository access needed: this job only talks to Netlify.
+permissions: {}
+
+jobs:
+  redeploy:
+    name: Trigger Netlify production build
+    runs-on: ubuntu-latest
+    steps:
+      - name: POST the Netlify build hook
+        env:
+          HOOK_URL: ${{ secrets.NETLIFY_BUILD_HOOK }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${HOOK_URL:-}" ]; then
+            echo "::error::NETLIFY_BUILD_HOOK is not set. See the setup notes at the top of this file."
+            exit 1
+          fi
+
+          # -o /dev/null so a non-2xx body cannot splash the hook URL into logs.
+          status=$(curl -sS -X POST -d '{}' -o /dev/null -w '%{http_code}' "$HOOK_URL")
+
+          case "$status" in
+            200|201|202)
+              echo "Netlify accepted the trigger (HTTP $status)."
+              echo "Build progress: https://app.netlify.com/ -> the site -> Deploys"
+              ;;
+            404)
+              echo "::error::HTTP 404 — the build hook no longer exists. Recreate it in Netlify and update the secret."
+              exit 1
+              ;;
+            *)
+              echo "::error::Netlify returned HTTP $status. The build was not triggered."
+              exit 1
+              ;;
+          esac
